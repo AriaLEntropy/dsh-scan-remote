@@ -19,6 +19,13 @@ import {
   readBody,
   readJsonBody,
 } from "./limits.js";
+import { ProtocolStore } from "./protocol-store.js";
+import {
+  PROTOCOL_VERSION,
+  pairAgentsRequestSchema,
+  pairClaimRequestSchema,
+  rejectOutdatedProtocol,
+} from "./protocol.js";
 import { isWebAsset, serveWeb } from "./web.js";
 
 type Envelope = {
@@ -110,6 +117,7 @@ const trustProxy = ["1", "true"].includes(
 );
 mkdirSync(dirname(dbPath), { recursive: true });
 const store = new Store(dbPath);
+const protocolStore = new ProtocolStore(store.db);
 const deviceConnections = new Map<string, WebSocket>();
 const deviceCapabilities = new Map<string, Set<string>>();
 const pendingHttp = new Map<string, PendingHttp>();
@@ -311,6 +319,10 @@ function bearer(req: IncomingMessage) {
   const value = req.headers.authorization;
   return value?.startsWith("Bearer ") ? value.slice(7) : undefined;
 }
+function headerValue(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
 function account(req: IncomingMessage) {
   const access = verifyToken(bearer(req), secret);
   if (access?.kind === "access") return String(access.sub);
@@ -341,6 +353,7 @@ function isRelayApi(pathname: string) {
     pathname.startsWith("/admin/api/") ||
     pathname === "/access-ticket" ||
     pathname.startsWith("/auth/") ||
+    pathname.startsWith("/agent/") ||
     pathname.startsWith("/pair/") ||
     pathname.startsWith("/host-management/") ||
     pathname.startsWith("/device-management/") ||
@@ -525,6 +538,7 @@ async function api(req: IncomingMessage, res: ServerResponse) {
     req.url ?? "/",
     `http://${req.headers.host ?? "localhost"}`,
   );
+  res.setHeader("x-protocol-version", PROTOCOL_VERSION);
   if (apiRateLimited(req, res, url.pathname)) return;
   let input: any = {};
   if (req.method !== "GET" && req.method !== "HEAD") {
@@ -611,6 +625,93 @@ async function api(req: IncomingMessage, res: ServerResponse) {
   }
   if (req.method === "POST" && url.pathname === "/auth/refresh") {
     return json(res, 410, { error: "accounts_removed" });
+  }
+  const protocolRoute =
+    url.pathname.startsWith("/agent/") ||
+    url.pathname === "/pair/claim" ||
+    url.pathname === "/pair/agents";
+  if (protocolRoute) {
+    const role = url.pathname.startsWith("/agent/") ? "agent" : "client";
+    const rejection = rejectOutdatedProtocol(role, req.headers["x-protocol-version"]);
+    if (rejection) return json(res, rejection.status, rejection.body, rejection.headers);
+  }
+  if (req.method === "POST" && url.pathname === "/agent/register") {
+    if (rateLimited(req, res, "agent-register", 10)) return;
+    const created = protocolStore.registerAgent();
+    return json(res, 201, {
+      agentId: created.agentId,
+      agentToken: created.agentToken,
+      code: created.code,
+      expiresAt: new Date(created.expiresAt).toISOString(),
+    });
+  }
+  if (req.method === "POST" && url.pathname === "/agent/invite") {
+    if (rateLimited(req, res, "agent-invite", 10)) return;
+    const agentId = headerValue(req, "x-agent-id");
+    const token = bearer(req);
+    if (!agentId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyAgent(agentId, token))
+      return json(res, 401, { error: "unauthorized" });
+    const invited = protocolStore.inviteAgent(agentId);
+    if (!invited.ok) {
+      return json(res, invited.error === "not_claimed" ? 409 : 404, {
+        error: invited.error,
+      });
+    }
+    return json(res, 201, {
+      code: invited.code,
+      expiresAt: new Date(invited.expiresAt).toISOString(),
+    });
+  }
+  if (req.method === "POST" && url.pathname === "/pair/claim") {
+    if (rateLimited(req, res, "pair-claim", 10)) return;
+    const parsed = pairClaimRequestSchema.safeParse(input);
+    if (!parsed.success)
+      return json(res, 400, { error: "invalid_request" });
+    const claimed = protocolStore.claim(
+      parsed.data.code,
+      parsed.data.keyEnvelope,
+      parsed.data.sealedName,
+    );
+    if (!claimed.ok) {
+      const status =
+        claimed.error === "phone_limit"
+          ? 409
+          : claimed.error === "invalid"
+            ? 400
+            : 404;
+      return json(res, status, { error: claimed.error });
+    }
+    return json(res, 201, {
+      pairId: claimed.pairId,
+      clientToken: claimed.clientToken,
+      agents: claimed.agents,
+    });
+  }
+  if (req.method === "POST" && url.pathname === "/pair/agents") {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return json(res, 401, { error: "unauthorized" });
+    const parsed = pairAgentsRequestSchema.safeParse(input);
+    if (!parsed.success)
+      return json(res, 400, { error: "invalid_request" });
+    const added = protocolStore.addAgent(
+      pairId,
+      parsed.data.code,
+      parsed.data.keyEnvelope,
+    );
+    if (!added.ok) {
+      const status =
+        added.error === "agent_limit"
+          ? 409
+          : added.error === "invalid"
+            ? 400
+            : 404;
+      return json(res, status, { error: added.error });
+    }
+    return json(res, 201, { agent: added.agent });
   }
   if (req.method === "POST" && url.pathname === "/pair/session") {
     try {

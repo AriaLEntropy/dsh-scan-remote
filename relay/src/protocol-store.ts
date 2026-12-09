@@ -5,9 +5,21 @@
  */
 import type Database from "better-sqlite3";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { SealedEvent, SealedSnapshot } from "./protocol.js";
+import type { SealedCommand, SealedEvent, SealedSnapshot } from "./protocol.js";
 
 export const CODE_TTL_MS = 5 * 60_000;
+export const COMMAND_TTL_MS = 10 * 60_000;
+export const MAX_COMMANDS_PER_AGENT = 50;
+
+function commandTtlMs(): number {
+  const value = Number(process.env.COMMAND_TTL_MS);
+  return Number.isSafeInteger(value) && value > 0 ? value : COMMAND_TTL_MS;
+}
+
+function maxCommandsPerAgent(): number {
+  const value = Number(process.env.COMMAND_QUEUE_MAX);
+  return Number.isSafeInteger(value) && value > 0 ? value : MAX_COMMANDS_PER_AGENT;
+}
 export const MAX_PHONES_PER_PAIR = 10;
 export const MAX_AGENTS_PER_PAIR = 10;
 
@@ -26,6 +38,10 @@ export type ProtocolStoreError =
   | "agent_limit"
   | "not_claimed"
   | "invalid";
+
+export type EnqueueResult =
+  | { ok: true }
+  | { ok: false; error: "not_found" | "queue_full" };
 
 export type ClaimResult =
   | {
@@ -112,6 +128,17 @@ export class ProtocolStore {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS protocol_snapshots_pair ON protocol_snapshots(pair_id);
+      CREATE TABLE IF NOT EXISTS protocol_commands (
+        row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        command_id TEXT NOT NULL,
+        pair_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        command_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS protocol_commands_agent ON protocol_commands(agent_id, created_at);
     `);
     this.ensureSeqColumn();
   }
@@ -394,6 +421,114 @@ export class ProtocolStore {
     }
 
     return { pairId, seq: this.bumpSeq(pairId, now), snapshotChanged: true };
+  }
+
+  agentInPair(pairId: string, agentId: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM protocol_agents
+         WHERE id = ? AND pair_id = ? AND removed_at IS NULL`,
+      )
+      .get(agentId, pairId) as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  enqueueCommand(
+    pairId: string,
+    agentId: string,
+    command: SealedCommand,
+    now = Date.now(),
+  ): EnqueueResult {
+    if (!this.agentInPair(pairId, agentId)) return { ok: false, error: "not_found" };
+    const count = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM protocol_commands WHERE agent_id = ?`,
+      )
+      .get(agentId) as { count: number };
+    if (count.count >= maxCommandsPerAgent()) return { ok: false, error: "queue_full" };
+    this.db
+      .prepare(
+        `INSERT INTO protocol_commands
+           (command_id, pair_id, agent_id, command_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        command.id,
+        pairId,
+        agentId,
+        JSON.stringify(command),
+        now,
+        now + commandTtlMs(),
+      );
+    return { ok: true };
+  }
+
+  /** 重连后重投未 ack 的命令；调用方负责真正写入连接 */
+  pendingCommands(agentId: string, now = Date.now()): SealedCommand[] {
+    const rows = this.db
+      .prepare(
+        `SELECT command_json, row_id FROM protocol_commands
+         WHERE agent_id = ? AND expires_at > ? ORDER BY created_at, row_id`,
+      )
+      .all(agentId, now) as Array<{ command_json: string; row_id: number }>;
+    const mark = this.db.prepare(
+      `UPDATE protocol_commands SET delivered_at = ? WHERE row_id = ?`,
+    );
+    const commands: SealedCommand[] = [];
+    for (const row of rows) {
+      mark.run(now, row.row_id);
+      try {
+        commands.push(JSON.parse(row.command_json) as SealedCommand);
+      } catch {
+        // 坏行跳过，交给过期清理
+      }
+    }
+    return commands;
+  }
+
+  ackCommands(agentId: string, commandIds: string[]): void {
+    if (commandIds.length === 0) return;
+    const placeholders = commandIds.map(() => "?").join(",");
+    this.db
+      .prepare(
+        `DELETE FROM protocol_commands WHERE agent_id = ? AND command_id IN (${placeholders})`,
+      )
+      .run(agentId, ...commandIds);
+  }
+
+  /** 过期的命令记为 CommandResult{error:"expired"}，写进该 Agent 的快照 */
+  expireCommands(now = Date.now()): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT row_id, command_id, agent_id, pair_id FROM protocol_commands WHERE expires_at <= ?`,
+      )
+      .all(now) as Array<{
+      row_id: number;
+      command_id: string;
+      agent_id: string;
+      pair_id: string;
+    }>;
+    if (rows.length === 0) return [];
+    const changedPairs = new Set<string>();
+    const remove = this.db.prepare(`DELETE FROM protocol_commands WHERE row_id = ?`);
+    for (const row of rows) {
+      const snapshot = this.loadSnapshot(row.agent_id, now);
+      snapshot.recentResults = [
+        {
+          commandId: row.command_id,
+          finishedAt: new Date(now).toISOString(),
+          error: "expired",
+        },
+        ...snapshot.recentResults.filter(
+          (result) => result.commandId !== row.command_id,
+        ),
+      ].slice(0, 20);
+      this.saveSnapshot(row.agent_id, row.pair_id, snapshot, now);
+      this.bumpSeq(row.pair_id, now);
+      remove.run(row.row_id);
+      changedPairs.add(row.pair_id);
+    }
+    return [...changedPairs];
   }
 
   setMinClientProtocol(agentId: string, value: string | undefined, now = Date.now()): void {

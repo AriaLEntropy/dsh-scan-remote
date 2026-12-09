@@ -23,6 +23,7 @@ import { ProtocolStore } from "./protocol-store.js";
 import {
   PROTOCOL_VERSION,
   agentFrameSchema,
+  sealedCommandSchema,
   pairAgentsRequestSchema,
   pairClaimRequestSchema,
   rejectOutdatedProtocol,
@@ -120,6 +121,7 @@ mkdirSync(dirname(dbPath), { recursive: true });
 const store = new Store(dbPath);
 const protocolStore = new ProtocolStore(store.db);
 const agentConnections = new Map<string, WebSocket>();
+const agentReady = new Set<string>();
 const snapshotWaiters = new Map<string, Set<() => void>>();
 const agentUpgradeAuth = new WeakMap<
   IncomingMessage,
@@ -142,6 +144,10 @@ const maintenanceTimer = setInterval(() => {
   store.cleanupExpired();
 }, 15 * 60_000);
 maintenanceTimer.unref();
+const commandExpiryTimer = setInterval(() => {
+  for (const pairId of protocolStore.expireCommands()) notifySnapshot(pairId);
+}, envInteger("COMMAND_EXPIRY_INTERVAL_MS", 60_000));
+commandExpiryTimer.unref();
 
 function httpTimeout(channel: string, res: ServerResponse) {
   return setTimeout(() => {
@@ -779,6 +785,33 @@ async function api(req: IncomingMessage, res: ServerResponse) {
     }
     return json(res, 201, { agent: added.agent });
   }
+  if (req.method === "POST" && url.pathname === "/client/commands") {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return json(res, 401, { error: "unauthorized" });
+    if (Buffer.byteLength(JSON.stringify(input)) > 16 * 1024)
+      return json(res, 413, { error: "request_too_large" });
+    const parsed = sealedCommandSchema.safeParse(input);
+    if (!parsed.success) return json(res, 400, { error: "invalid_request" });
+    const queued = protocolStore.enqueueCommand(pairId, parsed.data.agentId, parsed.data);
+    if (!queued.ok) {
+      const status = queued.error === "queue_full" ? 503 : 404;
+      return json(res, status, { error: queued.error });
+    }
+    const connection = agentConnections.get(parsed.data.agentId);
+    let delivered = false;
+    if (connection && agentReady.has(parsed.data.agentId)) {
+      try {
+        connection.send(JSON.stringify({ type: "command", command: parsed.data }));
+        delivered = true;
+      } catch {
+        delivered = false;
+      }
+    }
+    return json(res, 202, { commandId: parsed.data.id, delivered });
+  }
   if (req.method === "GET" && url.pathname === "/client/snapshot") {
     const pairId = headerValue(req, "x-pair-id");
     const token = bearer(req);
@@ -1325,6 +1358,7 @@ agentWss.on("connection", (ws, req) => {
     return;
   }
   const previous = agentConnections.get(auth.agentId);
+  agentReady.delete(auth.agentId);
   agentConnections.set(auth.agentId, ws);
   if (previous && previous !== ws) previous.close(4000, "replaced");
 
@@ -1355,9 +1389,16 @@ agentWss.on("connection", (ws, req) => {
           ...(auth.keyEnvelope !== undefined ? { keyEnvelope: auth.keyEnvelope } : {}),
         }),
       );
+      agentReady.add(auth.agentId);
+      for (const command of protocolStore.pendingCommands(auth.agentId)) {
+        ws.send(JSON.stringify({ type: "command", command }));
+      }
       return;
     }
 
+    if (parsed.data.type === "ack") {
+      protocolStore.ackCommands(auth.agentId, parsed.data.commandIds);
+    }
     if (parsed.data.type === "event") {
       const changed = protocolStore.recordEvent(auth.agentId, parsed.data.event);
       if (changed?.snapshotChanged) notifySnapshot(changed.pairId);
@@ -1367,6 +1408,7 @@ agentWss.on("connection", (ws, req) => {
   ws.on("close", () => {
     if (agentConnections.get(auth.agentId) !== ws) return;
     agentConnections.delete(auth.agentId);
+    agentReady.delete(auth.agentId);
     const offline = protocolStore.setAgentOnline(auth.agentId, false);
     if (offline) notifySnapshot(offline.pairId);
   });

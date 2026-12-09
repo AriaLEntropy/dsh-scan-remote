@@ -224,4 +224,5 @@ export const pairAgentsRequestSchema = z.object({
 });
 
 export type SealedSnapshot = z.infer<typeof sealedSnapshotSchema>;
+export type SealedCommand = z.infer<typeof sealedCommandSchema>;
 export type SealedEvent = z.infer<typeof sealedEventSchema>;

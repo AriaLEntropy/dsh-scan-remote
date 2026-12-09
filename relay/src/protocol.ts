@@ -222,3 +222,6 @@ export const pairAgentsRequestSchema = z.object({
   code: z.string().regex(/^\d{6}$/),
   keyEnvelope: keyEnvelopeSchema,
 });
+
+export type SealedSnapshot = z.infer<typeof sealedSnapshotSchema>;
+export type SealedEvent = z.infer<typeof sealedEventSchema>;

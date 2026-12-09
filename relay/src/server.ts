@@ -22,6 +22,7 @@ import {
 import { ProtocolStore } from "./protocol-store.js";
 import {
   PROTOCOL_VERSION,
+  agentFrameSchema,
   pairAgentsRequestSchema,
   pairClaimRequestSchema,
   rejectOutdatedProtocol,
@@ -118,6 +119,13 @@ const trustProxy = ["1", "true"].includes(
 mkdirSync(dirname(dbPath), { recursive: true });
 const store = new Store(dbPath);
 const protocolStore = new ProtocolStore(store.db);
+const agentConnections = new Map<string, WebSocket>();
+const snapshotWaiters = new Map<string, Set<() => void>>();
+const agentUpgradeAuth = new WeakMap<
+  IncomingMessage,
+  { agentId: string; pairId: string; keyEnvelope: unknown }
+>();
+const snapshotWaitMs = envInteger("SNAPSHOT_WAIT_MS", 25_000);
 const deviceConnections = new Map<string, WebSocket>();
 const deviceCapabilities = new Map<string, Set<string>>();
 const pendingHttp = new Map<string, PendingHttp>();
@@ -315,6 +323,62 @@ function rejectUpgrade(
       `Retry-After: ${retryAfter}\r\n\r\n${payload}`,
   );
 }
+function rejectUpgradeWith(
+  socket: Duplex,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+) {
+  const payload = JSON.stringify(body);
+  const reason =
+    status === 401
+      ? "Unauthorized"
+      : status === 409
+        ? "Conflict"
+        : status === 412
+          ? "Precondition Failed"
+          : status === 426
+            ? "Upgrade Required"
+            : status === 429
+              ? "Too Many Requests"
+              : "Service Unavailable";
+  const lines = Object.entries(headers).map(([key, value]) => `${key}: ${value}\r\n`).join("");
+  socket.end(
+    `HTTP/1.1 ${status} ${reason}\r\n` +
+      "Connection: close\r\n" +
+      "Content-Type: application/json\r\n" +
+      `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
+      lines +
+      `\r\n${payload}`,
+  );
+}
+
+function notifySnapshot(pairId: string): void {
+  const waiters = snapshotWaiters.get(pairId);
+  if (!waiters) return;
+  for (const wake of [...waiters]) wake();
+}
+
+function waitForSnapshotChange(pairId: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const waiters = snapshotWaiters.get(pairId) ?? new Set<() => void>();
+    snapshotWaiters.set(pairId, waiters);
+    let settled = false;
+    const done = (changed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      waiters.delete(wake);
+      if (waiters.size === 0) snapshotWaiters.delete(pairId);
+      resolve(changed);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref?.();
+    const wake = () => done(true);
+    waiters.add(wake);
+  });
+}
+
 function bearer(req: IncomingMessage) {
   const value = req.headers.authorization;
   return value?.startsWith("Bearer ") ? value.slice(7) : undefined;
@@ -354,6 +418,7 @@ function isRelayApi(pathname: string) {
     pathname === "/access-ticket" ||
     pathname.startsWith("/auth/") ||
     pathname.startsWith("/agent/") ||
+    pathname.startsWith("/client/") ||
     pathname.startsWith("/pair/") ||
     pathname.startsWith("/host-management/") ||
     pathname.startsWith("/device-management/") ||
@@ -628,6 +693,7 @@ async function api(req: IncomingMessage, res: ServerResponse) {
   }
   const protocolRoute =
     url.pathname.startsWith("/agent/") ||
+    url.pathname.startsWith("/client/") ||
     url.pathname === "/pair/claim" ||
     url.pathname === "/pair/agents";
   if (protocolRoute) {
@@ -712,6 +778,28 @@ async function api(req: IncomingMessage, res: ServerResponse) {
       return json(res, status, { error: added.error });
     }
     return json(res, 201, { agent: added.agent });
+  }
+  if (req.method === "GET" && url.pathname === "/client/snapshot") {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return json(res, 401, { error: "unauthorized" });
+    const current = protocolStore.pairSeq(pairId);
+    if (current === undefined) return json(res, 401, { error: "unauthorized" });
+    const sinceRaw = url.searchParams.get("since");
+    const since = sinceRaw && /^-?\d+$/.test(sinceRaw) ? Number(sinceRaw) : -1;
+    if (since === current) {
+      const changed = await waitForSnapshotChange(pairId, snapshotWaitMs);
+      if (!changed) {
+        res.writeHead(304, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+    }
+    const snapshot = protocolStore.mergedSnapshot(pairId);
+    if (!snapshot) return json(res, 401, { error: "unauthorized" });
+    return json(res, 200, snapshot);
   }
   if (req.method === "POST" && url.pathname === "/pair/session") {
     try {
@@ -1149,6 +1237,7 @@ const server = http.createServer(
 );
 server.maxRequestsPerSocket = envInteger("MAX_REQUESTS_PER_SOCKET", 1_000);
 
+const agentWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 const wss = new WebSocketServer({
   noServer: true,
   maxPayload: wsPayloadLimit,
@@ -1229,6 +1318,60 @@ function setupSecureClient(
   });
 }
 
+agentWss.on("connection", (ws, req) => {
+  const auth = agentUpgradeAuth.get(req);
+  if (!auth) {
+    ws.close(1008, "unauthorized");
+    return;
+  }
+  const previous = agentConnections.get(auth.agentId);
+  agentConnections.set(auth.agentId, ws);
+  if (previous && previous !== ws) previous.close(4000, "replaced");
+
+  const online = protocolStore.setAgentOnline(auth.agentId, true);
+  if (online) notifySnapshot(online.pairId);
+
+  let ready = false;
+  ws.on("message", (raw) => {
+    let frame: unknown;
+    try {
+      frame = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    const parsed = agentFrameSchema.safeParse(frame);
+    if (!parsed.success) return;
+
+    if (!ready) {
+      if (parsed.data.type !== "ready") return;
+      ready = true;
+      if (parsed.data.minClientProtocol) {
+        protocolStore.setMinClientProtocol(auth.agentId, parsed.data.minClientProtocol);
+      }
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          pairId: auth.pairId,
+          ...(auth.keyEnvelope !== undefined ? { keyEnvelope: auth.keyEnvelope } : {}),
+        }),
+      );
+      return;
+    }
+
+    if (parsed.data.type === "event") {
+      const changed = protocolStore.recordEvent(auth.agentId, parsed.data.event);
+      if (changed?.snapshotChanged) notifySnapshot(changed.pairId);
+    }
+  });
+
+  ws.on("close", () => {
+    if (agentConnections.get(auth.agentId) !== ws) return;
+    agentConnections.delete(auth.agentId);
+    const offline = protocolStore.setAgentOnline(auth.agentId, false);
+    if (offline) notifySnapshot(offline.pairId);
+  });
+});
+
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(
     req.url ?? "/",
@@ -1243,6 +1386,28 @@ server.on("upgrade", (req, socket, head) => {
     return rejectUpgrade(socket, 429, "rate_limited", retryAfter);
   if (wss.clients.size >= wsConnectionLimit)
     return rejectUpgrade(socket, 503, "capacity_reached");
+  if (url.pathname === "/agent/ws") {
+    const rejection = rejectOutdatedProtocol("agent", req.headers["x-protocol-version"]);
+    if (rejection)
+      return rejectUpgradeWith(socket, rejection.status, rejection.body, rejection.headers);
+    const agentId = headerValue(req, "x-agent-id");
+    const token = bearer(req);
+    if (!agentId || !token)
+      return rejectUpgradeWith(socket, 401, { error: "unauthorized" });
+    const auth = protocolStore.agentConnection(agentId, token);
+    if ("error" in auth)
+      return rejectUpgradeWith(socket, auth.error === "unclaimed" ? 409 : 401, {
+        error: auth.error,
+      });
+    agentUpgradeAuth.set(req, {
+      agentId,
+      pairId: auth.pairId,
+      keyEnvelope: auth.keyEnvelope,
+    });
+    return agentWss.handleUpgrade(req, socket, head, (ws) =>
+      agentWss.emit("connection", ws, req),
+    );
+  }
   if (url.pathname === "/device")
     return wss.handleUpgrade(req, socket, head, (ws) =>
       wss.emit("connection", ws, req),

@@ -5,6 +5,7 @@
  */
 import type Database from "better-sqlite3";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { SealedEvent, SealedSnapshot } from "./protocol.js";
 
 export const CODE_TTL_MS = 5 * 60_000;
 export const MAX_PHONES_PER_PAIR = 10;
@@ -104,7 +105,24 @@ export class ProtocolStore {
       );
       CREATE INDEX IF NOT EXISTS protocol_agents_pair ON protocol_agents(pair_id);
       CREATE INDEX IF NOT EXISTS protocol_clients_pair ON protocol_clients(pair_id);
+      CREATE TABLE IF NOT EXISTS protocol_snapshots (
+        agent_id TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS protocol_snapshots_pair ON protocol_snapshots(pair_id);
     `);
+    this.ensureSeqColumn();
+  }
+
+  private ensureSeqColumn(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(protocol_pairs)")
+      .all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "seq")) {
+      this.db.exec("ALTER TABLE protocol_pairs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   registerAgent(now = Date.now()): { agentId: string; agentToken: string; code: string; expiresAt: number } {
@@ -278,6 +296,255 @@ export class ProtocolStore {
     const hash = sha256(token);
     const match = row.find((item) => !item.revoked_at && sameHash(item.token_hash, hash));
     return match ? { clientId: match.id } : undefined;
+  }
+
+  agentConnection(
+    agentId: string,
+    token: string,
+  ): { pairId: string; keyEnvelope: unknown } | { error: "unauthorized" | "unclaimed" } {
+    const row = this.db
+      .prepare(
+        `SELECT pair_id, token_hash, key_envelope, removed_at FROM protocol_agents WHERE id = ?`,
+      )
+      .get(agentId) as
+      | {
+          pair_id: string | null;
+          token_hash: string;
+          key_envelope: string | null;
+          removed_at: number | null;
+        }
+      | undefined;
+    if (!row || row.removed_at) return { error: "unauthorized" };
+    if (!sameHash(row.token_hash, sha256(token))) return { error: "unauthorized" };
+    if (!row.pair_id) return { error: "unclaimed" };
+    return {
+      pairId: row.pair_id,
+      keyEnvelope: row.key_envelope ? JSON.parse(row.key_envelope) : undefined,
+    };
+  }
+
+  setAgentOnline(
+    agentId: string,
+    online: boolean,
+    now = Date.now(),
+  ): { pairId: string; seq: number } | undefined {
+    const row = this.db
+      .prepare(`SELECT pair_id FROM protocol_agents WHERE id = ? AND removed_at IS NULL`)
+      .get(agentId) as { pair_id: string | null } | undefined;
+    if (!row?.pair_id) return undefined;
+    this.db
+      .prepare(
+        `UPDATE protocol_agents SET online = ?, last_seen_at = ? WHERE id = ?`,
+      )
+      .run(online ? 1 : 0, now, agentId);
+    return { pairId: row.pair_id, seq: this.bumpSeq(row.pair_id, now) };
+  }
+
+  recordEvent(
+    agentId: string,
+    event: SealedEvent,
+    now = Date.now(),
+  ): { pairId: string; seq: number; snapshotChanged: boolean } | undefined {
+    const row = this.db
+      .prepare(`SELECT pair_id FROM protocol_agents WHERE id = ? AND removed_at IS NULL`)
+      .get(agentId) as { pair_id: string | null } | undefined;
+    if (!row?.pair_id) return undefined;
+    const pairId = row.pair_id;
+
+    if (event.kind === "snapshot" && event.snapshot) {
+      this.saveSnapshot(agentId, pairId, event.snapshot, now);
+    } else if (event.kind === "taskUpdated" && event.task) {
+      const snapshot = this.loadSnapshot(agentId, now);
+      snapshot.tasks = [
+        ...snapshot.tasks.filter((task) => task.id !== event.task!.id),
+        event.task,
+      ];
+      this.saveSnapshot(agentId, pairId, snapshot, now);
+    } else if (event.kind === "taskRemoved" && event.taskId) {
+      const snapshot = this.loadSnapshot(agentId, now);
+      snapshot.tasks = snapshot.tasks.filter((task) => task.id !== event.taskId);
+      this.saveSnapshot(agentId, pairId, snapshot, now);
+    } else if (event.kind === "commandResult" && event.commandResult) {
+      const snapshot = this.loadSnapshot(agentId, now);
+      snapshot.recentResults = [
+        event.commandResult,
+        ...snapshot.recentResults.filter(
+          (result) => result.commandId !== event.commandResult!.commandId,
+        ),
+      ].slice(0, 20);
+      this.saveSnapshot(agentId, pairId, snapshot, now);
+    } else if (event.kind === "taskMessages" && event.taskMessages) {
+      const snapshot = this.loadSnapshot(agentId, now);
+      snapshot.recentMessages = [
+        ...snapshot.recentMessages.filter(
+          (messages) => messages.taskId !== event.taskMessages!.taskId,
+        ),
+        event.taskMessages,
+      ].slice(-20);
+      this.saveSnapshot(agentId, pairId, snapshot, now);
+    } else if (event.kind === "notify") {
+      this.db
+        .prepare(`UPDATE protocol_agents SET last_seen_at = ? WHERE id = ?`)
+        .run(now, agentId);
+      return {
+        pairId,
+        seq: this.pairSeq(pairId) ?? 0,
+        snapshotChanged: false,
+      };
+    }
+
+    return { pairId, seq: this.bumpSeq(pairId, now), snapshotChanged: true };
+  }
+
+  setMinClientProtocol(agentId: string, value: string | undefined, now = Date.now()): void {
+    const row = this.db
+      .prepare(`SELECT pair_id FROM protocol_agents WHERE id = ? AND removed_at IS NULL`)
+      .get(agentId) as { pair_id: string | null } | undefined;
+    if (!row?.pair_id) return;
+    this.db
+      .prepare(`UPDATE protocol_agents SET min_client_protocol = ? WHERE id = ?`)
+      .run(value ?? null, agentId);
+    this.bumpSeq(row.pair_id, now);
+  }
+
+  pairSeq(pairId: string): number | undefined {
+    const row = this.db
+      .prepare(`SELECT seq FROM protocol_pairs WHERE id = ? AND revoked_at IS NULL`)
+      .get(pairId) as { seq: number } | undefined;
+    return row?.seq;
+  }
+
+  mergedSnapshot(pairId: string, now = Date.now()): SealedSnapshot | undefined {
+    const pair = this.db
+      .prepare(`SELECT seq FROM protocol_pairs WHERE id = ? AND revoked_at IS NULL`)
+      .get(pairId) as { seq: number } | undefined;
+    if (!pair) return undefined;
+
+    const rows = this.db
+      .prepare(
+        `SELECT a.id, a.online, a.last_seen_at, s.snapshot_json
+         FROM protocol_agents a
+         LEFT JOIN protocol_snapshots s ON s.agent_id = a.id
+         WHERE a.pair_id = ? AND a.removed_at IS NULL ORDER BY a.created_at`,
+      )
+      .all(pairId) as Array<{
+      id: string;
+      online: number;
+      last_seen_at: number | null;
+      snapshot_json: string | null;
+    }>;
+
+    const agents: SealedSnapshot["agents"] = [];
+    const tasks: SealedSnapshot["tasks"] = [];
+    const projects: SealedSnapshot["projects"] = [];
+    const results: SealedSnapshot["recentResults"] = [];
+    const messages: SealedSnapshot["recentMessages"] = [];
+    const nowIso = new Date(now).toISOString();
+
+    for (const row of rows) {
+      const stored = row.snapshot_json ? this.parseSnapshot(row.snapshot_json, now) : undefined;
+      const known = stored?.agents.find((agent) => agent.agentId === row.id);
+      agents.push({
+        agentId: row.id,
+        online: Boolean(row.online),
+        lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at).toISOString() : "",
+        sealed: known?.sealed ?? null,
+      });
+      if (stored) {
+        tasks.push(...stored.tasks);
+        projects.push(...stored.projects);
+        results.push(...stored.recentResults);
+        messages.push(...stored.recentMessages);
+      }
+    }
+
+    tasks.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    results.sort((left, right) => right.finishedAt.localeCompare(left.finishedAt));
+    const projectByAgent = new Map<string, SealedSnapshot["projects"][number]>();
+    for (const project of projects) projectByAgent.set(project.agentId, project);
+
+    const snapshot: SealedSnapshot = {
+      agents: agents.slice(0, 10),
+      tasks: tasks.slice(0, 400),
+      projects: [...projectByAgent.values()].slice(0, 60),
+      recentResults: results.slice(0, 20),
+      recentMessages: messages.slice(-20),
+      seq: pair.seq,
+      generatedAt: nowIso,
+    };
+    return snapshot;
+  }
+
+  private bumpSeq(pairId: string, now: number): number {
+    this.db
+      .prepare(
+        `UPDATE protocol_pairs SET seq = seq + 1, last_active_at = ? WHERE id = ?`,
+      )
+      .run(now, pairId);
+    const row = this.db
+      .prepare(`SELECT seq FROM protocol_pairs WHERE id = ?`)
+      .get(pairId) as { seq: number };
+    return row.seq;
+  }
+
+  private loadSnapshot(agentId: string, now: number): SealedSnapshot {
+    const row = this.db
+      .prepare(`SELECT snapshot_json FROM protocol_snapshots WHERE agent_id = ?`)
+      .get(agentId) as { snapshot_json: string } | undefined;
+    return row ? this.parseSnapshot(row.snapshot_json, now) : this.emptySnapshot(now);
+  }
+
+  private saveSnapshot(
+    agentId: string,
+    pairId: string,
+    snapshot: SealedSnapshot,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO protocol_snapshots (agent_id, pair_id, snapshot_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           pair_id = excluded.pair_id,
+           snapshot_json = excluded.snapshot_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(agentId, pairId, JSON.stringify(snapshot), now);
+    this.db
+      .prepare(`UPDATE protocol_agents SET last_seen_at = ? WHERE id = ?`)
+      .run(now, agentId);
+  }
+
+  private parseSnapshot(json: string, now: number): SealedSnapshot {
+    try {
+      const parsed = JSON.parse(json) as SealedSnapshot;
+      return {
+        agents: Array.isArray(parsed.agents) ? parsed.agents : [],
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+        recentResults: Array.isArray(parsed.recentResults) ? parsed.recentResults : [],
+        recentMessages: Array.isArray(parsed.recentMessages) ? parsed.recentMessages : [],
+        seq: Number.isInteger(parsed.seq) ? parsed.seq : 0,
+        generatedAt:
+          typeof parsed.generatedAt === "string"
+            ? parsed.generatedAt
+            : new Date(now).toISOString(),
+      };
+    } catch {
+      return this.emptySnapshot(now);
+    }
+  }
+
+  private emptySnapshot(now: number): SealedSnapshot {
+    return {
+      agents: [],
+      tasks: [],
+      projects: [],
+      recentResults: [],
+      recentMessages: [],
+      seq: 0,
+      generatedAt: new Date(now).toISOString(),
+    };
   }
 
   private findCode(

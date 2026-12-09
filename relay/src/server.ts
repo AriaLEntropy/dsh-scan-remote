@@ -122,6 +122,10 @@ const store = new Store(dbPath);
 const protocolStore = new ProtocolStore(store.db);
 const agentConnections = new Map<string, WebSocket>();
 const agentReady = new Set<string>();
+const clientSockets = new Map<WebSocket, { pairId: string; pending: boolean }>();
+const clientUpgradeAuth = new WeakMap<IncomingMessage, { pairId: string; since: number }>();
+const clientWsLimit = envInteger("CLIENT_WS_LIMIT_PER_PAIR", 30);
+const SNAPSHOT_CHANGED_BYTES = 512 * 1024;
 const snapshotWaiters = new Map<string, Set<() => void>>();
 const agentUpgradeAuth = new WeakMap<
   IncomingMessage,
@@ -361,8 +365,33 @@ function rejectUpgradeWith(
 
 function notifySnapshot(pairId: string): void {
   const waiters = snapshotWaiters.get(pairId);
-  if (!waiters) return;
-  for (const wake of [...waiters]) wake();
+  if (waiters) for (const wake of [...waiters]) wake();
+  for (const [ws, state] of clientSockets) {
+    if (state.pairId === pairId) scheduleClientFrame(ws);
+  }
+}
+
+function clientFrame(pairId: string): string | undefined {
+  const snapshot = protocolStore.mergedSnapshot(pairId);
+  if (!snapshot) return undefined;
+  const body = JSON.stringify(snapshot);
+  if (Buffer.byteLength(body) > SNAPSHOT_CHANGED_BYTES)
+    return JSON.stringify({ type: "changed", seq: snapshot.seq });
+  return JSON.stringify({ type: "snapshot", snapshot });
+}
+
+function scheduleClientFrame(ws: WebSocket): void {
+  const state = clientSockets.get(ws);
+  if (!state || state.pending) return;
+  state.pending = true;
+  setImmediate(() => {
+    const current = clientSockets.get(ws);
+    if (!current) return;
+    current.pending = false;
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const frame = clientFrame(current.pairId);
+    if (frame) ws.send(frame);
+  });
 }
 
 function waitForSnapshotChange(pairId: string, timeoutMs: number): Promise<boolean> {
@@ -1271,6 +1300,7 @@ const server = http.createServer(
 server.maxRequestsPerSocket = envInteger("MAX_REQUESTS_PER_SOCKET", 1_000);
 
 const agentWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+const clientWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 const wss = new WebSocketServer({
   noServer: true,
   maxPayload: wsPayloadLimit,
@@ -1351,6 +1381,37 @@ function setupSecureClient(
   });
 }
 
+clientWss.on("connection", (ws, req) => {
+  const auth = clientUpgradeAuth.get(req);
+  if (!auth) {
+    ws.close(1008, "unauthorized");
+    return;
+  }
+  let count = 0;
+  for (const state of clientSockets.values()) if (state.pairId === auth.pairId) count += 1;
+  if (count >= clientWsLimit) {
+    const oldest = [...clientSockets.entries()].find(
+      ([, state]) => state.pairId === auth.pairId,
+    );
+    if (oldest) {
+      clientSockets.delete(oldest[0]);
+      oldest[0].close(1008, "too many connections");
+    }
+  }
+  clientSockets.set(ws, { pairId: auth.pairId, pending: false });
+  const current = protocolStore.pairSeq(auth.pairId);
+  if (current !== undefined && auth.since !== current) {
+    const frame = clientFrame(auth.pairId);
+    if (frame) ws.send(frame);
+  }
+  ws.on("message", () => {
+    // 客户端不发数据帧；发了也忽略
+  });
+  ws.on("close", () => {
+    clientSockets.delete(ws);
+  });
+});
+
 agentWss.on("connection", (ws, req) => {
   const auth = agentUpgradeAuth.get(req);
   if (!auth) {
@@ -1428,6 +1489,23 @@ server.on("upgrade", (req, socket, head) => {
     return rejectUpgrade(socket, 429, "rate_limited", retryAfter);
   if (wss.clients.size >= wsConnectionLimit)
     return rejectUpgrade(socket, 503, "capacity_reached");
+  if (url.pathname === "/client/ws") {
+    const rejection = rejectOutdatedProtocol("client", req.headers["x-protocol-version"]);
+    if (rejection)
+      return rejectUpgradeWith(socket, rejection.status, rejection.body, rejection.headers);
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token)
+      return rejectUpgradeWith(socket, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return rejectUpgradeWith(socket, 401, { error: "unauthorized" });
+    const sinceRaw = url.searchParams.get("since");
+    const since = sinceRaw && /^-?\d+$/.test(sinceRaw) ? Number(sinceRaw) : -1;
+    clientUpgradeAuth.set(req, { pairId, since });
+    return clientWss.handleUpgrade(req, socket, head, (ws) =>
+      clientWss.emit("connection", ws, req),
+    );
+  }
   if (url.pathname === "/agent/ws") {
     const rejection = rejectOutdatedProtocol("agent", req.headers["x-protocol-version"]);
     if (rejection)

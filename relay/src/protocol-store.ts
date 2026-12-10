@@ -10,6 +10,19 @@ import type { SealedCommand, SealedEvent, SealedSnapshot } from "./protocol.js";
 export const CODE_TTL_MS = 5 * 60_000;
 export const COMMAND_TTL_MS = 10 * 60_000;
 export const MAX_COMMANDS_PER_AGENT = 50;
+export const ARTIFACT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const ARTIFACT_MAX_BYTES = 10 * 1024 * 1024;
+export const ARTIFACT_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+
+export function artifactTtlMs(): number {
+  const value = Number(process.env.ARTIFACT_TTL_MS);
+  return Number.isSafeInteger(value) && value > 0 ? value : ARTIFACT_TTL_MS;
+}
+
+export function artifactMaxBytes(): number {
+  const value = Number(process.env.ARTIFACT_MAX_BYTES);
+  return Number.isSafeInteger(value) && value > 0 ? value : ARTIFACT_MAX_BYTES;
+}
 
 function commandTtlMs(): number {
   const value = Number(process.env.COMMAND_TTL_MS);
@@ -38,6 +51,20 @@ export type ProtocolStoreError =
   | "agent_limit"
   | "not_claimed"
   | "invalid";
+
+export type ArtifactRow = {
+  artifactId: string;
+  pairId: string;
+  agentId: string;
+  uploader: "agent" | "client";
+  bytes: Buffer;
+  size: number;
+  expiresAt: number;
+};
+
+export type PutArtifactResult =
+  | { ok: true; size: number; expiresAt: number }
+  | { ok: false; error: "conflict" | "not_found" };
 
 export type EnqueueResult =
   | { ok: true }
@@ -139,6 +166,17 @@ export class ProtocolStore {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS protocol_commands_agent ON protocol_commands(agent_id, created_at);
+      CREATE TABLE IF NOT EXISTS protocol_artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        uploader TEXT NOT NULL,
+        bytes BLOB NOT NULL,
+        size INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS protocol_artifacts_pair ON protocol_artifacts(pair_id);
     `);
     this.ensureSeqColumn();
   }
@@ -421,6 +459,138 @@ export class ProtocolStore {
     }
 
     return { pairId, seq: this.bumpSeq(pairId, now), snapshotChanged: true };
+  }
+
+  putArtifact(options: {
+    pairId?: string;
+    agentId: string;
+    artifactId: string;
+    uploader: "agent" | "client";
+    bytes: Buffer;
+    now?: number;
+  }): PutArtifactResult {
+    const now = options.now ?? Date.now();
+    const agent = this.db
+      .prepare(`SELECT pair_id, removed_at FROM protocol_agents WHERE id = ?`)
+      .get(options.agentId) as { pair_id: string | null; removed_at: number | null } | undefined;
+    if (!agent || agent.removed_at) return { ok: false, error: "not_found" };
+    if (options.uploader === "agent") {
+      if (!agent.pair_id) return { ok: false, error: "conflict" };
+    } else if (!options.pairId || agent.pair_id !== options.pairId) {
+      return { ok: false, error: "not_found" };
+    }
+    const pairId = options.pairId ?? agent.pair_id!;
+
+    const existing = this.db
+      .prepare(`SELECT pair_id, agent_id FROM protocol_artifacts WHERE artifact_id = ?`)
+      .get(options.artifactId) as { pair_id: string; agent_id: string } | undefined;
+    if (existing) {
+      const sameOwner =
+        options.uploader === "agent"
+          ? existing.agent_id === options.agentId
+          : existing.pair_id === pairId;
+      if (!sameOwner) return { ok: false, error: "conflict" };
+    }
+
+    const expiresAt = now + artifactTtlMs();
+    this.db
+      .prepare(
+        `INSERT INTO protocol_artifacts
+           (artifact_id, pair_id, agent_id, uploader, bytes, size, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(artifact_id) DO UPDATE SET
+           pair_id = excluded.pair_id,
+           agent_id = excluded.agent_id,
+           uploader = excluded.uploader,
+           bytes = excluded.bytes,
+           size = excluded.size,
+           created_at = excluded.created_at,
+           expires_at = excluded.expires_at`,
+      )
+      .run(
+        options.artifactId,
+        pairId,
+        options.agentId,
+        options.uploader,
+        options.bytes,
+        options.bytes.length,
+        now,
+        expiresAt,
+      );
+    return { ok: true, size: options.bytes.length, expiresAt };
+  }
+
+  getArtifactForClient(
+    pairId: string,
+    agentId: string,
+    artifactId: string,
+    now = Date.now(),
+  ): ArtifactRow | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT artifact_id, pair_id, agent_id, uploader, bytes, size, expires_at
+         FROM protocol_artifacts
+         WHERE artifact_id = ? AND pair_id = ? AND agent_id = ? AND expires_at > ?`,
+      )
+      .get(artifactId, pairId, agentId, now) as
+      | {
+          artifact_id: string;
+          pair_id: string;
+          agent_id: string;
+          uploader: string;
+          bytes: Buffer;
+          size: number;
+          expires_at: number;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      artifactId: row.artifact_id,
+      pairId: row.pair_id,
+      agentId: row.agent_id,
+      uploader: row.uploader === "agent" ? "agent" : "client",
+      bytes: row.bytes,
+      size: row.size,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  getArtifactForAgent(
+    agentId: string,
+    artifactId: string,
+    now = Date.now(),
+  ): ArtifactRow | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT artifact_id, pair_id, agent_id, uploader, bytes, size, expires_at
+         FROM protocol_artifacts
+         WHERE artifact_id = ? AND agent_id = ? AND uploader = 'client' AND expires_at > ?`,
+      )
+      .get(artifactId, agentId, now) as
+      | {
+          artifact_id: string;
+          pair_id: string;
+          agent_id: string;
+          uploader: string;
+          bytes: Buffer;
+          size: number;
+          expires_at: number;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      artifactId: row.artifact_id,
+      pairId: row.pair_id,
+      agentId: row.agent_id,
+      uploader: "client",
+      bytes: row.bytes,
+      size: row.size,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  cleanupArtifacts(now = Date.now()): void {
+    this.db.prepare(`DELETE FROM protocol_artifacts WHERE expires_at <= ?`).run(now);
   }
 
   agentInPair(pairId: string, agentId: string): boolean {

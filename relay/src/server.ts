@@ -19,7 +19,11 @@ import {
   readBody,
   readJsonBody,
 } from "./limits.js";
-import { ProtocolStore } from "./protocol-store.js";
+import {
+  ARTIFACT_ID_PATTERN,
+  ProtocolStore,
+  artifactMaxBytes,
+} from "./protocol-store.js";
 import {
   PROTOCOL_VERSION,
   agentFrameSchema,
@@ -146,6 +150,7 @@ const rateLimiter = new FixedWindowRateLimiter();
 const maintenanceTimer = setInterval(() => {
   rateLimiter.sweep();
   store.cleanupExpired();
+  protocolStore.cleanupArtifacts();
 }, 15 * 60_000);
 maintenanceTimer.unref();
 const commandExpiryTimer = setInterval(() => {
@@ -633,6 +638,93 @@ function consumeSecureWebTicket(req: IncomingMessage): {
   };
 }
 
+async function handleArtifactUpload(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): Promise<boolean> {
+  const agentMatch = /^\/agent\/artifacts\/([^/]+)$/.exec(url.pathname);
+  const clientMatch = /^\/client\/uploads\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+  if (!agentMatch && !clientMatch) return false;
+
+  const agentId = agentMatch ? headerValue(req, "x-agent-id") : clientMatch![1];
+  const artifactId = agentMatch ? agentMatch[1] : clientMatch![2];
+  const token = bearer(req);
+  const pairId = clientMatch ? headerValue(req, "x-pair-id") : undefined;
+  if (!agentId || !token || (clientMatch && !pairId)) {
+    json(res, 401, { error: "unauthorized" });
+    return true;
+  }
+  if (agentMatch) {
+    const auth = protocolStore.agentConnection(agentId, token);
+    if ("error" in auth) {
+      json(res, auth.error === "unclaimed" ? 409 : 401, { error: auth.error });
+      return true;
+    }
+  }
+  if (clientMatch && !protocolStore.verifyClient(pairId!, token)) {
+    json(res, 401, { error: "unauthorized" });
+    return true;
+  }
+  if (!ARTIFACT_ID_PATTERN.test(artifactId)) {
+    json(res, 400, { error: "invalid_artifact_id" });
+    return true;
+  }
+  if ((req.headers["content-type"] ?? "") !== "application/octet-stream") {
+    json(res, 415, { error: "unsupported_media_type" });
+    return true;
+  }
+
+  const limit = artifactMaxBytes();
+  let body: Buffer;
+  try {
+    body = await readBody(req, limit + 1);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      json(res, 413, { error: "request_too_large", limit });
+      return true;
+    }
+    throw error;
+  }
+  if (body.length > limit) {
+    json(res, 413, { error: "request_too_large", limit });
+    return true;
+  }
+  if (body.length === 0) {
+    json(res, 400, { error: "empty_body" });
+    return true;
+  }
+
+  const bucket = agentMatch ? `artifact-agent:${agentId}` : `artifact-client:${pairId}`;
+  const retryAfter = rateLimiter.take(
+    bucket,
+    agentMatch ? 120 : 60,
+    60 * 60_000,
+  );
+  if (retryAfter) {
+    json(res, 429, { error: "rate_limited", retryAfter }, { "retry-after": String(retryAfter) });
+    return true;
+  }
+
+  const stored = protocolStore.putArtifact({
+    ...(clientMatch ? { pairId: pairId! } : {}),
+    agentId,
+    artifactId,
+    uploader: agentMatch ? "agent" : "client",
+    bytes: body,
+  });
+  if (!stored.ok) {
+    json(res, stored.error === "conflict" ? 409 : 404, { error: stored.error });
+    return true;
+  }
+  json(res, 201, {
+    id: artifactId,
+    size: stored.size,
+    expiresAt: new Date(stored.expiresAt).toISOString(),
+  });
+  return true;
+}
+
 async function api(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(
     req.url ?? "/",
@@ -640,6 +732,20 @@ async function api(req: IncomingMessage, res: ServerResponse) {
   );
   res.setHeader("x-protocol-version", PROTOCOL_VERSION);
   if (apiRateLimited(req, res, url.pathname)) return;
+  const protocolRoute =
+    url.pathname.startsWith("/agent/") ||
+    url.pathname.startsWith("/client/") ||
+    url.pathname === "/pair/claim" ||
+    url.pathname === "/pair/agents";
+  if (protocolRoute) {
+    const role = url.pathname.startsWith("/agent/") ? "agent" : "client";
+    const rejection = rejectOutdatedProtocol(role, req.headers["x-protocol-version"]);
+    if (rejection) return json(res, rejection.status, rejection.body, rejection.headers);
+  }
+  if (req.method === "PUT") {
+    const handled = await handleArtifactUpload(req, res, url);
+    if (handled) return;
+  }
   let input: any = {};
   if (req.method !== "GET" && req.method !== "HEAD") {
     try {
@@ -726,16 +832,6 @@ async function api(req: IncomingMessage, res: ServerResponse) {
   if (req.method === "POST" && url.pathname === "/auth/refresh") {
     return json(res, 410, { error: "accounts_removed" });
   }
-  const protocolRoute =
-    url.pathname.startsWith("/agent/") ||
-    url.pathname.startsWith("/client/") ||
-    url.pathname === "/pair/claim" ||
-    url.pathname === "/pair/agents";
-  if (protocolRoute) {
-    const role = url.pathname.startsWith("/agent/") ? "agent" : "client";
-    const rejection = rejectOutdatedProtocol(role, req.headers["x-protocol-version"]);
-    if (rejection) return json(res, rejection.status, rejection.body, rejection.headers);
-  }
   if (req.method === "POST" && url.pathname === "/agent/register") {
     if (rateLimited(req, res, "agent-register", 10)) return;
     const created = protocolStore.registerAgent();
@@ -813,6 +909,48 @@ async function api(req: IncomingMessage, res: ServerResponse) {
       return json(res, status, { error: added.error });
     }
     return json(res, 201, { agent: added.agent });
+  }
+  const clientArtifact = /^\/client\/artifacts\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "GET" && clientArtifact) {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return json(res, 401, { error: "unauthorized" });
+    const artifact = protocolStore.getArtifactForClient(
+      pairId,
+      clientArtifact[1],
+      clientArtifact[2],
+    );
+    if (!artifact) return json(res, 404, { error: "not_found" });
+    res.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-length": artifact.size,
+      "cache-control": "private, max-age=86400",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+    });
+    res.end(artifact.bytes);
+    return;
+  }
+  const agentUpload = /^\/agent\/uploads\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "GET" && agentUpload) {
+    const agentId = headerValue(req, "x-agent-id");
+    const token = bearer(req);
+    if (!agentId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyAgent(agentId, token))
+      return json(res, 401, { error: "unauthorized" });
+    const artifact = protocolStore.getArtifactForAgent(agentId, agentUpload[1]);
+    if (!artifact) return json(res, 404, { error: "not_found" });
+    res.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-length": artifact.size,
+      "cache-control": "private, max-age=86400",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+    });
+    res.end(artifact.bytes);
+    return;
   }
   if (req.method === "POST" && url.pathname === "/client/commands") {
     const pairId = headerValue(req, "x-pair-id");

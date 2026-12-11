@@ -226,3 +226,10 @@ export const pairAgentsRequestSchema = z.object({
 export type SealedSnapshot = z.infer<typeof sealedSnapshotSchema>;
 export type SealedCommand = z.infer<typeof sealedCommandSchema>;
 export type SealedEvent = z.infer<typeof sealedEventSchema>;
+
+export const deviceRegistrationSchema = z.object({
+  token: z.string().min(1).max(4096),
+  platform: z.enum(["ios", "watchos", "android", "harmony"]),
+  environment: z.enum(["sandbox", "production"]),
+  sealedName: sealed,
+});

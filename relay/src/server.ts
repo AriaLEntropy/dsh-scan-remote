@@ -24,9 +24,11 @@ import {
   ProtocolStore,
   artifactMaxBytes,
 } from "./protocol-store.js";
+import { createStandInDriver, pushCopy, type PushMessage } from "./push.js";
 import {
   PROTOCOL_VERSION,
   agentFrameSchema,
+  deviceRegistrationSchema,
   sealedCommandSchema,
   pairAgentsRequestSchema,
   pairClaimRequestSchema,
@@ -153,6 +155,12 @@ const maintenanceTimer = setInterval(() => {
   protocolStore.cleanupArtifacts();
 }, 15 * 60_000);
 maintenanceTimer.unref();
+const pushDriver = createStandInDriver(process.env.PUSH_STANDIN_FILE);
+const pushDedup = new Map<string, number>();
+setInterval(() => {
+  const cutoff = Date.now() - 120_000;
+  for (const [key, at] of pushDedup) if (at < cutoff) pushDedup.delete(key);
+}, 60_000).unref();
 const commandExpiryTimer = setInterval(() => {
   for (const pairId of protocolStore.expireCommands()) notifySnapshot(pairId);
 }, envInteger("COMMAND_EXPIRY_INTERVAL_MS", 60_000));
@@ -338,6 +346,49 @@ function rejectUpgrade(
       `Retry-After: ${retryAfter}\r\n\r\n${payload}`,
   );
 }
+async function dispatchNotify(
+  pairId: string,
+  notify: {
+    taskId: string;
+    agentId: string;
+    category: "TASK_APPROVAL" | "TASK_INPUT" | "TASK_DONE" | "TASK_FAILED";
+    requestId?: string;
+    sealed: string;
+  },
+): Promise<void> {
+  const devices = protocolStore.devicesForPair(pairId);
+  if (devices.length === 0) return;
+  const now = Date.now();
+  const key = `${pairId}:${notify.taskId}:${notify.category}`;
+  const last = pushDedup.get(key);
+  if (last !== undefined && now - last < 60_000) return;
+  pushDedup.set(key, now);
+
+  const copy = pushCopy(notify.category);
+  for (const device of devices) {
+    const message: PushMessage = {
+      token: device.token,
+      platform: device.platform,
+      environment: device.environment,
+      title: copy.title,
+      body: copy.body,
+      data: {
+        taskId: notify.taskId,
+        agentId: notify.agentId,
+        category: notify.category,
+        ...(notify.requestId ? { requestId: notify.requestId } : {}),
+        sealed: notify.sealed,
+      },
+    };
+    try {
+      const result = await pushDriver.send(message);
+      if (result === "invalid-token") protocolStore.removeDeviceByToken(device.token);
+    } catch {
+      // 推送失败不影响事件落盘
+    }
+  }
+}
+
 function rejectUpgradeWith(
   socket: Duplex,
   status: number,
@@ -950,6 +1001,38 @@ async function api(req: IncomingMessage, res: ServerResponse) {
       "content-security-policy": "sandbox",
     });
     res.end(artifact.bytes);
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/client/devices") {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    const client = protocolStore.verifyClient(pairId, token);
+    if (!client) return json(res, 401, { error: "unauthorized" });
+    const parsed = deviceRegistrationSchema.safeParse(input);
+    if (!parsed.success) return json(res, 400, { error: "invalid_request" });
+    const registered = protocolStore.registerDevice(pairId, client.clientId, parsed.data);
+    if (!registered.ok) return json(res, 409, { error: registered.error });
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  const deviceDelete = /^\/client\/devices\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "DELETE" && deviceDelete) {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return json(res, 401, { error: "unauthorized" });
+    let deviceToken: string;
+    try {
+      deviceToken = decodeURIComponent(deviceDelete[1]);
+    } catch {
+      return json(res, 400, { error: "invalid_token" });
+    }
+    protocolStore.removeDevice(pairId, deviceToken);
+    res.writeHead(204);
+    res.end();
     return;
   }
   if (req.method === "POST" && url.pathname === "/client/commands") {
@@ -1600,7 +1683,19 @@ agentWss.on("connection", (ws, req) => {
     }
     if (parsed.data.type === "event") {
       const changed = protocolStore.recordEvent(auth.agentId, parsed.data.event);
-      if (changed?.snapshotChanged) notifySnapshot(changed.pairId);
+      if (changed) {
+        if (parsed.data.event.kind === "notify" && parsed.data.event.notify) {
+          const notify = parsed.data.event.notify;
+          void dispatchNotify(changed.pairId, {
+            taskId: notify.taskId,
+            agentId: notify.agentId,
+            category: notify.category,
+            ...(notify.requestId ? { requestId: notify.requestId } : {}),
+            sealed: notify.sealed,
+          });
+        }
+        if (changed.snapshotChanged) notifySnapshot(changed.pairId);
+      }
     }
   });
 

@@ -52,6 +52,23 @@ export type ProtocolStoreError =
   | "not_claimed"
   | "invalid";
 
+export type DeviceRow = {
+  token: string;
+  pairId: string;
+  clientId: string;
+  platform: string;
+  environment: string;
+  sealedName?: string;
+  createdAt: number;
+};
+
+export type DeviceRegistration = {
+  token: string;
+  platform: "ios" | "watchos" | "android" | "harmony";
+  environment: "sandbox" | "production";
+  sealedName: string;
+};
+
 export type ArtifactRow = {
   artifactId: string;
   pairId: string;
@@ -177,6 +194,16 @@ export class ProtocolStore {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS protocol_artifacts_pair ON protocol_artifacts(pair_id);
+      CREATE TABLE IF NOT EXISTS protocol_devices (
+        token TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        sealed_name TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS protocol_devices_pair ON protocol_devices(pair_id);
     `);
     this.ensureSeqColumn();
   }
@@ -459,6 +486,87 @@ export class ProtocolStore {
     }
 
     return { pairId, seq: this.bumpSeq(pairId, now), snapshotChanged: true };
+  }
+
+  registerDevice(
+    pairId: string,
+    clientId: string,
+    device: DeviceRegistration,
+    now = Date.now(),
+  ): { ok: true } | { ok: false; error: "device_limit" } {
+    const count = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM protocol_devices WHERE pair_id = ?`)
+      .get(pairId) as { count: number };
+    const existing = this.db
+      .prepare(`SELECT 1 AS ok FROM protocol_devices WHERE token = ?`)
+      .get(device.token) as { ok: number } | undefined;
+    if (!existing && count.count >= 10) return { ok: false, error: "device_limit" };
+    this.db
+      .prepare(
+        `INSERT INTO protocol_devices
+           (token, pair_id, client_id, platform, environment, sealed_name, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(token) DO UPDATE SET
+           pair_id = excluded.pair_id,
+           client_id = excluded.client_id,
+           platform = excluded.platform,
+           environment = excluded.environment,
+           sealed_name = excluded.sealed_name,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        device.token,
+        pairId,
+        clientId,
+        device.platform,
+        device.environment,
+        device.sealedName,
+        now,
+      );
+    // iOS / Android 改名同步到手机凭据；手表不覆盖手机名
+    if (device.platform !== "watchos") {
+      this.db
+        .prepare(`UPDATE protocol_clients SET sealed_name = ? WHERE id = ? AND pair_id = ?`)
+        .run(device.sealedName, clientId, pairId);
+    }
+    return { ok: true };
+  }
+
+  removeDevice(pairId: string, token: string): boolean {
+    const result = this.db
+      .prepare(`DELETE FROM protocol_devices WHERE pair_id = ? AND token = ?`)
+      .run(pairId, token);
+    return result.changes === 1;
+  }
+
+  removeDeviceByToken(token: string): void {
+    this.db.prepare(`DELETE FROM protocol_devices WHERE token = ?`).run(token);
+  }
+
+  devicesForPair(pairId: string): DeviceRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT token, pair_id, client_id, platform, environment, sealed_name, created_at
+         FROM protocol_devices WHERE pair_id = ? ORDER BY created_at`,
+      )
+      .all(pairId) as Array<{
+      token: string;
+      pair_id: string;
+      client_id: string;
+      platform: string;
+      environment: string;
+      sealed_name: string | null;
+      created_at: number;
+    }>;
+    return rows.map((row) => ({
+      token: row.token,
+      pairId: row.pair_id,
+      clientId: row.client_id,
+      platform: row.platform,
+      environment: row.environment,
+      ...(row.sealed_name ? { sealedName: row.sealed_name } : {}),
+      createdAt: row.created_at,
+    }));
   }
 
   putArtifact(options: {

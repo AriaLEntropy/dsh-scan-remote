@@ -28,7 +28,9 @@ import { createStandInDriver, pushCopy, type PushMessage } from "./push.js";
 import {
   PROTOCOL_VERSION,
   agentFrameSchema,
+  compareProtocol,
   deviceRegistrationSchema,
+  protocolVersionFromHeader,
   sealedCommandSchema,
   pairAgentsRequestSchema,
   pairClaimRequestSchema,
@@ -128,8 +130,14 @@ const store = new Store(dbPath);
 const protocolStore = new ProtocolStore(store.db);
 const agentConnections = new Map<string, WebSocket>();
 const agentReady = new Set<string>();
-const clientSockets = new Map<WebSocket, { pairId: string; pending: boolean }>();
-const clientUpgradeAuth = new WeakMap<IncomingMessage, { pairId: string; since: number }>();
+const clientSockets = new Map<
+  WebSocket,
+  { pairId: string; clientId: string; version: string; pending: boolean }
+>();
+const clientUpgradeAuth = new WeakMap<
+  IncomingMessage,
+  { pairId: string; clientId: string; since: number; version: string }
+>();
 const clientWsLimit = envInteger("CLIENT_WS_LIMIT_PER_PAIR", 30);
 const SNAPSHOT_CHANGED_BYTES = 512 * 1024;
 const snapshotWaiters = new Map<string, Set<() => void>>();
@@ -153,6 +161,7 @@ const maintenanceTimer = setInterval(() => {
   rateLimiter.sweep();
   store.cleanupExpired();
   protocolStore.cleanupArtifacts();
+  protocolStore.cleanupIdlePairs();
 }, 15 * 60_000);
 maintenanceTimer.unref();
 const pushDriver = createStandInDriver(process.env.PUSH_STANDIN_FILE);
@@ -434,6 +443,28 @@ function clientFrame(pairId: string): string | undefined {
   if (Buffer.byteLength(body) > SNAPSHOT_CHANGED_BYTES)
     return JSON.stringify({ type: "changed", seq: snapshot.seq });
   return JSON.stringify({ type: "snapshot", snapshot });
+}
+
+function closeClientSockets(
+  pairId: string,
+  predicate: (state: { clientId: string }) => boolean,
+  code: number,
+  reason: string,
+): void {
+  for (const [ws, state] of clientSockets) {
+    if (state.pairId === pairId && predicate(state)) {
+      clientSockets.delete(ws);
+      ws.close(code, reason);
+    }
+  }
+}
+
+function closeAgentSocket(agentId: string, code: number, reason: string): void {
+  const ws = agentConnections.get(agentId);
+  if (!ws) return;
+  agentConnections.delete(agentId);
+  agentReady.delete(agentId);
+  ws.close(code, reason);
 }
 
 function scheduleClientFrame(ws: WebSocket): void {
@@ -793,6 +824,27 @@ async function api(req: IncomingMessage, res: ServerResponse) {
     const rejection = rejectOutdatedProtocol(role, req.headers["x-protocol-version"]);
     if (rejection) return json(res, rejection.status, rejection.body, rejection.headers);
   }
+  if (url.pathname.startsWith("/client/")) {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (pairId && token && protocolStore.verifyClient(pairId, token)) {
+      const minimum = protocolStore.pairMinClientProtocol(pairId);
+      if (
+        minimum &&
+        compareProtocol(
+          protocolVersionFromHeader(req.headers["x-protocol-version"]),
+          minimum,
+        ) < 0
+      ) {
+        return json(
+          res,
+          412,
+          { error: "upgrade required", minProtocol: minimum, protocol: PROTOCOL_VERSION },
+          { "x-min-protocol-version": minimum },
+        );
+      }
+    }
+  }
   if (req.method === "PUT") {
     const handled = await handleArtifactUpload(req, res, url);
     if (handled) return;
@@ -1002,6 +1054,88 @@ async function api(req: IncomingMessage, res: ServerResponse) {
     });
     res.end(artifact.bytes);
     return;
+  }
+  if (req.method === "GET" && url.pathname === "/pair/clients") {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    const client = pairId && token ? protocolStore.verifyClient(pairId, token) : undefined;
+    // 没有协议凭据时落到旧的隧道版 /pair/clients
+    if (client && pairId) return json(res, 200, {
+      clients: protocolStore.clientsForPair(pairId).map((item) => ({
+        id: item.id,
+        ...(item.sealedName ? { sealedName: item.sealedName } : {}),
+        addedAt: new Date(item.addedAt).toISOString(),
+        current: item.id === client.clientId,
+      })),
+    });
+  }
+  const clientDelete = /^\/pair\/clients\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "DELETE" && clientDelete) {
+    const token = bearer(req);
+    if (!token) return json(res, 401, { error: "unauthorized" });
+    const agentId = headerValue(req, "x-agent-id");
+    const pairHint = headerValue(req, "x-pair-id");
+    let pairId: string | undefined;
+    if (agentId) {
+      const agent = protocolStore.agentConnection(agentId, token);
+      pairId = "error" in agent ? undefined : agent.pairId;
+    } else if (pairHint) {
+      pairId = protocolStore.verifyClient(pairHint, token) ? pairHint : undefined;
+    }
+    if (!pairId) return json(res, 401, { error: "unauthorized" });
+    const removed = protocolStore.removeClient(pairId, clientDelete[1]);
+    if (!removed.ok) {
+      return json(res, removed.error === "last_client" ? 409 : 404, {
+        error: removed.error,
+      });
+    }
+    closeClientSockets(
+      pairId,
+      (state) => state.clientId === clientDelete[1],
+      4001,
+      "client revoked",
+    );
+    notifySnapshot(pairId);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  const agentDelete = /^\/pair\/agents\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "DELETE" && agentDelete) {
+    const pairId = headerValue(req, "x-pair-id");
+    const token = bearer(req);
+    if (!pairId || !token) return json(res, 401, { error: "unauthorized" });
+    if (!protocolStore.verifyClient(pairId, token))
+      return json(res, 401, { error: "unauthorized" });
+    const removed = protocolStore.removeAgent(pairId, agentDelete[1]);
+    if (!removed.ok) return json(res, 404, { error: removed.error });
+    closeAgentSocket(agentDelete[1], 4001, "agent removed");
+    notifySnapshot(pairId);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/agent/devices") {
+    const agentId = headerValue(req, "x-agent-id");
+    const token = bearer(req);
+    if (!agentId || !token) return json(res, 401, { error: "unauthorized" });
+    const agent = protocolStore.agentConnection(agentId, token);
+    if ("error" in agent) {
+      return json(res, agent.error === "unclaimed" ? 409 : 401, { error: agent.error });
+    }
+    return json(res, 200, {
+      devices: protocolStore.devicesForPair(agent.pairId).map((device) => ({
+        sealedName: device.sealedName ?? null,
+        platform: device.platform,
+        lastSeenAt: new Date(device.createdAt).toISOString(),
+        clientId: device.clientId,
+      })),
+      clients: protocolStore.clientsForPair(agent.pairId).map((client) => ({
+        id: client.id,
+        ...(client.sealedName ? { sealedName: client.sealedName } : {}),
+        addedAt: new Date(client.addedAt).toISOString(),
+      })),
+    });
   }
   if (req.method === "POST" && url.pathname === "/client/devices") {
     const pairId = headerValue(req, "x-pair-id");
@@ -1228,6 +1362,30 @@ async function api(req: IncomingMessage, res: ServerResponse) {
     res.writeHead(204);
     res.end();
     return;
+  }
+  if (req.method === "POST" && url.pathname === "/pair/revoke") {
+    const token = bearer(req);
+    if (token) {
+      const agentId = headerValue(req, "x-agent-id");
+      const pairHint = headerValue(req, "x-pair-id");
+      let pairId: string | undefined;
+      if (agentId) {
+        const agent = protocolStore.agentConnection(agentId, token);
+        pairId = "error" in agent ? undefined : agent.pairId;
+      } else if (pairHint && protocolStore.verifyClient(pairHint, token)) {
+        pairId = pairHint;
+      }
+      if (pairId) {
+        protocolStore.revokePair(pairId);
+        closeClientSockets(pairId, () => true, 4001, "pair revoked");
+        for (const agent of protocolStore.agentsForPair(pairId)) {
+          closeAgentSocket(agent.agentId, 4001, "pair revoked");
+        }
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    }
   }
   if (req.method === "POST" && url.pathname === "/pair/revoke") {
     const token = bearer(req);
@@ -1619,7 +1777,12 @@ clientWss.on("connection", (ws, req) => {
       oldest[0].close(1008, "too many connections");
     }
   }
-  clientSockets.set(ws, { pairId: auth.pairId, pending: false });
+  clientSockets.set(ws, {
+    pairId: auth.pairId,
+    clientId: auth.clientId,
+    version: auth.version,
+    pending: false,
+  });
   const current = protocolStore.pairSeq(auth.pairId);
   if (current !== undefined && auth.since !== current) {
     const frame = clientFrame(auth.pairId);
@@ -1663,6 +1826,18 @@ agentWss.on("connection", (ws, req) => {
       ready = true;
       if (parsed.data.minClientProtocol) {
         protocolStore.setMinClientProtocol(auth.agentId, parsed.data.minClientProtocol);
+        const minimum = protocolStore.pairMinClientProtocol(auth.pairId);
+        if (minimum) {
+          for (const [ws, state] of clientSockets) {
+            if (
+              state.pairId === auth.pairId &&
+              compareProtocol(state.version, minimum) < 0
+            ) {
+              clientSockets.delete(ws);
+              ws.close(4002, "client upgrade required");
+            }
+          }
+        }
       }
       ws.send(
         JSON.stringify({
@@ -1730,11 +1905,22 @@ server.on("upgrade", (req, socket, head) => {
     const token = bearer(req);
     if (!pairId || !token)
       return rejectUpgradeWith(socket, 401, { error: "unauthorized" });
-    if (!protocolStore.verifyClient(pairId, token))
+    const client = protocolStore.verifyClient(pairId, token);
+    if (!client)
       return rejectUpgradeWith(socket, 401, { error: "unauthorized" });
+    const version = protocolVersionFromHeader(req.headers["x-protocol-version"]);
+    const minimum = protocolStore.pairMinClientProtocol(pairId);
+    if (minimum && compareProtocol(version, minimum) < 0) {
+      return rejectUpgradeWith(
+        socket,
+        412,
+        { error: "upgrade required", minProtocol: minimum, protocol: PROTOCOL_VERSION },
+        { "x-min-protocol-version": minimum },
+      );
+    }
     const sinceRaw = url.searchParams.get("since");
     const since = sinceRaw && /^-?\d+$/.test(sinceRaw) ? Number(sinceRaw) : -1;
-    clientUpgradeAuth.set(req, { pairId, since });
+    clientUpgradeAuth.set(req, { pairId, clientId: client.clientId, since, version });
     return clientWss.handleUpgrade(req, socket, head, (ws) =>
       clientWss.emit("connection", ws, req),
     );

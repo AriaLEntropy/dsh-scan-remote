@@ -52,6 +52,19 @@ export type ProtocolStoreError =
   | "not_claimed"
   | "invalid";
 
+export type ClientView = {
+  id: string;
+  sealedName?: string;
+  addedAt: number;
+};
+
+export type AgentView = {
+  agentId: string;
+  online: boolean;
+  lastSeenAt: number | null;
+  minClientProtocol?: string;
+};
+
 export type DeviceRow = {
   token: string;
   pairId: string;
@@ -118,6 +131,16 @@ function randomToken(): string {
 
 function codeFromNumber(): string {
   return String(100000 + (randomBytes(4).readUInt32BE(0) % 900000));
+}
+
+function compareProtocolValues(left: string, right: string): number {
+  const a = left.split(".").map((part) => (/^\d+$/.test(part) ? Number(part) : 0));
+  const b = right.split(".").map((part) => (/^\d+$/.test(part) ? Number(part) : 0));
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference) return difference;
+  }
+  return 0;
 }
 
 function sameHash(left: string, right: string): boolean {
@@ -376,10 +399,18 @@ export class ProtocolStore {
       | undefined;
     if (!row || row.removed_at || !row.pair_id) return undefined;
     if (!sameHash(row.token_hash, sha256(token))) return undefined;
+    const pair = this.db
+      .prepare(`SELECT revoked_at FROM protocol_pairs WHERE id = ?`)
+      .get(row.pair_id) as { revoked_at: number | null } | undefined;
+    if (!pair || pair.revoked_at) return undefined;
     return { pairId: row.pair_id };
   }
 
   verifyClient(pairId: string, token: string): { clientId: string } | undefined {
+    const pair = this.db
+      .prepare(`SELECT revoked_at FROM protocol_pairs WHERE id = ?`)
+      .get(pairId) as { revoked_at: number | null } | undefined;
+    if (!pair || pair.revoked_at) return undefined;
     const row = this.db
       .prepare(
         `SELECT id, token_hash, revoked_at FROM protocol_clients WHERE pair_id = ?`,
@@ -486,6 +517,125 @@ export class ProtocolStore {
     }
 
     return { pairId, seq: this.bumpSeq(pairId, now), snapshotChanged: true };
+  }
+
+  clientsForPair(pairId: string): ClientView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, sealed_name, added_at FROM protocol_clients
+         WHERE pair_id = ? AND revoked_at IS NULL ORDER BY added_at`,
+      )
+      .all(pairId) as Array<{ id: string; sealed_name: string | null; added_at: number }>;
+    return rows.map((row) => ({
+      id: row.id,
+      ...(row.sealed_name ? { sealedName: row.sealed_name } : {}),
+      addedAt: row.added_at,
+    }));
+  }
+
+  agentsForPair(pairId: string): AgentView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, online, last_seen_at, min_client_protocol FROM protocol_agents
+         WHERE pair_id = ? AND removed_at IS NULL ORDER BY created_at`,
+      )
+      .all(pairId) as Array<{
+      id: string;
+      online: number;
+      last_seen_at: number | null;
+      min_client_protocol: string | null;
+    }>;
+    return rows.map((row) => ({
+      agentId: row.id,
+      online: Boolean(row.online),
+      lastSeenAt: row.last_seen_at,
+      ...(row.min_client_protocol ? { minClientProtocol: row.min_client_protocol } : {}),
+    }));
+  }
+
+  removeClient(pairId: string, clientId: string): { ok: true } | { ok: false; error: "not_found" | "last_client" } {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM protocol_clients WHERE id = ? AND pair_id = ? AND revoked_at IS NULL`,
+      )
+      .get(clientId, pairId) as { ok: number } | undefined;
+    if (!row) return { ok: false, error: "not_found" };
+    const count = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM protocol_clients WHERE pair_id = ? AND revoked_at IS NULL`,
+      )
+      .get(pairId) as { count: number };
+    if (count.count <= 1) return { ok: false, error: "last_client" };
+    this.db
+      .prepare(`UPDATE protocol_clients SET revoked_at = ? WHERE id = ? AND pair_id = ?`)
+      .run(Date.now(), clientId, pairId);
+    this.db.prepare(`DELETE FROM protocol_devices WHERE client_id = ?`).run(clientId);
+    return { ok: true };
+  }
+
+  removeAgent(pairId: string, agentId: string): { ok: true } | { ok: false; error: "not_found" } {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM protocol_agents WHERE id = ? AND pair_id = ? AND removed_at IS NULL`,
+      )
+      .get(agentId, pairId) as { ok: number } | undefined;
+    if (!row) return { ok: false, error: "not_found" };
+    this.db
+      .prepare(`UPDATE protocol_agents SET removed_at = ?, online = 0 WHERE id = ?`)
+      .run(Date.now(), agentId);
+    this.db.prepare(`DELETE FROM protocol_snapshots WHERE agent_id = ?`).run(agentId);
+    this.db.prepare(`DELETE FROM protocol_commands WHERE agent_id = ?`).run(agentId);
+    this.db
+      .prepare(`DELETE FROM protocol_artifacts WHERE agent_id = ? AND uploader = 'agent'`)
+      .run(agentId);
+    return { ok: true };
+  }
+
+  revokePair(pairId: string): boolean {
+    const result = this.db
+      .prepare(`UPDATE protocol_pairs SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
+      .run(Date.now(), pairId);
+    if (result.changes !== 1) return false;
+    this.db.prepare(`DELETE FROM protocol_snapshots WHERE pair_id = ?`).run(pairId);
+    this.db.prepare(`DELETE FROM protocol_commands WHERE pair_id = ?`).run(pairId);
+    this.db.prepare(`DELETE FROM protocol_artifacts WHERE pair_id = ?`).run(pairId);
+    this.db.prepare(`DELETE FROM protocol_devices WHERE pair_id = ?`).run(pairId);
+    return true;
+  }
+
+  pairMinClientProtocol(pairId: string): string | undefined {
+    const rows = this.db
+      .prepare(
+        `SELECT min_client_protocol FROM protocol_agents
+         WHERE pair_id = ? AND removed_at IS NULL AND min_client_protocol IS NOT NULL`,
+      )
+      .all(pairId) as Array<{ min_client_protocol: string }>;
+    if (rows.length === 0) return undefined;
+    let highest = rows[0]!.min_client_protocol;
+    for (const row of rows) {
+      if (compareProtocolValues(row.min_client_protocol, highest) > 0) {
+        highest = row.min_client_protocol;
+      }
+    }
+    return highest;
+  }
+
+  cleanupIdlePairs(now = Date.now(), idleMs = 30 * 24 * 60 * 60 * 1000): string[] {
+    const cutoff = now - idleMs;
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM protocol_pairs WHERE last_active_at < ? AND revoked_at IS NULL`,
+      )
+      .all(cutoff) as Array<{ id: string }>;
+    for (const row of rows) {
+      this.db.prepare(`DELETE FROM protocol_snapshots WHERE pair_id = ?`).run(row.id);
+      this.db.prepare(`DELETE FROM protocol_commands WHERE pair_id = ?`).run(row.id);
+      this.db.prepare(`DELETE FROM protocol_artifacts WHERE pair_id = ?`).run(row.id);
+      this.db
+        .prepare(`UPDATE protocol_pairs SET last_active_at = ? WHERE id = ?`)
+        .run(now, row.id);
+    }
+    return rows.map((row) => row.id);
   }
 
   registerDevice(
